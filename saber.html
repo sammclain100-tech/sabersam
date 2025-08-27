@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Saber - Encrypted Messaging</title>
+  <!-- Load Tailwind CSS from CDN for styling -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Import Firebase SDKs as ES Modules -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, onSnapshot, collection, query, where, getDocs, addDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // --- Global Variables ---
+    // These variables are provided by the canvas environment.
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+    const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+    let db, auth;
+    let userId = null;
+    let privateKey = null;
+    let recipientPublicKey = null;
+    let chatUser = null;
+    let messageHistory = {};
+
+    // --- Helper Functions for Crypto Operations ---
+    // Converts an ArrayBuffer to a Base64 string for storage/transmission.
+    const arrayBufferToBase64 = (buffer) => {
+      const binary = new Uint8Array(buffer).reduce((acc, byte) => acc + String.fromCharCode(byte), '');
+      return btoa(binary);
+    };
+
+    // Converts a Base64 string back to an ArrayBuffer for decryption.
+    const base64ToArrayBuffer = (base64) => {
+      const binary = atob(base64);
+      const buffer = new ArrayBuffer(binary.length);
+      const bytes = new Uint8Array(buffer);
+      for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return buffer;
+    };
+
+    // --- UI Elements and State Management ---
+    const registerScreen = document.getElementById('register-screen');
+    const chatScreen = document.getElementById('chat-screen');
+    const statusText = document.getElementById('status-text');
+    const userIdText = document.getElementById('user-id-text');
+    const usernameInput = document.getElementById('username-input');
+    const registerButton = document.getElementById('register-button');
+    const contactListDiv = document.getElementById('contact-list');
+    const messagesContainer = document.getElementById('messages-container');
+    const messageInput = document.getElementById('message-input');
+    const sendButton = document.getElementById('send-button');
+    const messageErrorText = document.getElementById('message-error-text');
+    
+    const showScreen = (screen) => {
+      registerScreen.classList.add('hidden');
+      chatScreen.classList.add('hidden');
+      screen.classList.remove('hidden');
+    };
+
+    const setStatus = (message) => {
+      statusText.textContent = `Status: ${message}`;
+    };
+
+    // --- Firebase Initialization and Authentication ---
+    const initFirebase = async () => {
+      try {
+        if (!firebaseConfig) {
+          setStatus('Firebase config missing.');
+          return;
+        }
+
+        const app = initializeApp(firebaseConfig);
+        db = getFirestore(app);
+        auth = getAuth(app);
+
+        // Listen for authentication state changes
+        onAuthStateChanged(auth, async (user) => {
+          if (user) {
+            userId = user.uid;
+            userIdText.textContent = userId;
+            // Check for locally stored private key on sign-in
+            const localPrivateKey = localStorage.getItem(`privateKey-${userId}`);
+            if (localPrivateKey) {
+              try {
+                privateKey = await window.crypto.subtle.importKey(
+                  "pkcs8",
+                  base64ToArrayBuffer(localPrivateKey),
+                  { name: "RSA-OAEP", hash: "SHA-256" },
+                  true,
+                  ["decrypt"]
+                );
+                showScreen(chatScreen);
+                setupRealtimeListeners();
+              } catch (e) {
+                console.error("Failed to import local private key:", e);
+                setStatus("Failed to load your private key. Please re-register.");
+                showScreen(registerScreen);
+              }
+            } else {
+              showScreen(registerScreen);
+            }
+          } else {
+            // Sign in anonymously if no user is found
+            try {
+              if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+              } else {
+                await signInAnonymously(auth);
+              }
+            } catch (error) {
+              console.error("Sign-in failed:", error);
+              setStatus('Failed to sign in. Please try again.');
+            }
+          }
+        });
+
+      } catch (error) {
+        console.error("Firebase initialization failed:", error);
+        setStatus('Failed to initialize the application. Please refresh.');
+      }
+    };
+
+    // --- User Registration Logic ---
+    const handleRegister = async () => {
+      const username = usernameInput.value.trim();
+      if (!username) {
+        setStatus('Please enter a username.');
+        return;
+      }
+      setStatus('Generating your keys...');
+      
+      try {
+        // Generate a new RSA key pair
+        const keyPair = await window.crypto.subtle.generateKey(
+          {
+            name: "RSA-OAEP",
+            modulusLength: 2048,
+            publicExponent: new Uint8Array([1, 0, 1]),
+            hash: "SHA-256",
+          },
+          true,
+          ["encrypt", "decrypt"]
+        );
+
+        // Export keys for storage
+        const exportedPublicKey = await window.crypto.subtle.exportKey("spki", keyPair.publicKey);
+        const exportedPrivateKey = await window.crypto.subtle.exportKey("pkcs8", keyPair.privateKey);
+
+        // Set private key in memory and local storage
+        privateKey = keyPair.privateKey;
+        const privateKeyBase64 = arrayBufferToBase64(exportedPrivateKey);
+        localStorage.setItem(`privateKey-${userId}`, privateKeyBase64);
+        
+        // Save the public key to Firestore
+        const publicKeyBase64 = arrayBufferToBase64(exportedPublicKey);
+        const userDocRef = doc(db, `artifacts/${appId}/public/data/userProfiles/${userId}`);
+        await setDoc(userDocRef, {
+          username: username,
+          publicKey: publicKeyBase64,
+          timestamp: serverTimestamp()
+        });
+        
+        setStatus('Registration successful! You can now chat.');
+        showScreen(chatScreen);
+        setupRealtimeListeners();
+
+      } catch (e) {
+        console.error("Error during key generation or registration:", e);
+        setStatus('Registration failed. Please try again.');
+      }
+    };
+
+    // --- Real-time Data Listeners ---
+    const setupRealtimeListeners = () => {
+      // Listener for contact list
+      const contactsQuery = query(collection(db, `artifacts/${appId}/public/data/userProfiles`));
+      onSnapshot(contactsQuery, (snapshot) => {
+        contactListDiv.innerHTML = '';
+        let foundContacts = false;
+        snapshot.forEach((doc) => {
+          const data = doc.data();
+          if (doc.id !== userId) {
+            foundContacts = true;
+            const contactButton = document.createElement('button');
+            contactButton.textContent = data.username;
+            contactButton.setAttribute('data-uid', doc.id);
+            contactButton.setAttribute('data-public-key', data.publicKey);
+            contactButton.className = 'px-4 py-2 rounded-full transition-colors bg-gray-800 text-gray-300 hover:bg-gray-700';
+            contactButton.onclick = () => handleSelectRecipient(contactButton);
+            contactListDiv.appendChild(contactButton);
+          }
+        });
+
+        if (!foundContacts) {
+          contactListDiv.innerHTML = '<p class="text-gray-400 text-sm">No other users found. Share your User ID with a friend!</p>';
+        }
+      }, (error) => {
+        console.error("Error fetching contacts: ", error);
+        setStatus("Failed to fetch contact list.");
+      });
+
+      // Listener for messages
+      const messagesQuery = query(collection(db, `artifacts/${appId}/public/data/messages`), where('conversationId', '==', ''));
+      let unsubscribeMessages = () => {};
+
+      document.addEventListener('recipient-selected', (e) => {
+        unsubscribeMessages(); // Unsubscribe from previous conversation
+        
+        const selectedUid = e.detail.uid;
+        const conversationId = [userId, selectedUid].sort().join('_');
+        const q = query(
+          collection(db, `artifacts/${appId}/public/data/messages`),
+          where('conversationId', '==', conversationId)
+        );
+
+        unsubscribeMessages = onSnapshot(q, async (snapshot) => {
+          const updatedHistory = { ...messageHistory };
+          const newEncryptedMessages = [];
+          
+          for (const doc of snapshot.docs) {
+            const msg = doc.data();
+            if (msg.senderId === userId && updatedHistory[doc.id]?.decrypted) {
+              continue;
+            }
+            newEncryptedMessages.push({ id: doc.id, ...msg });
+          }
+
+          const decryptedMessages = await Promise.all(
+            newEncryptedMessages.map(async (msg) => {
+              try {
+                const encryptedData = base64ToArrayBuffer(msg.encryptedMessage);
+                const decryptedBuffer = await window.crypto.subtle.decrypt(
+                  { name: "RSA-OAEP" },
+                  privateKey,
+                  encryptedData
+                );
+                const decryptedMessage = new TextDecoder().decode(decryptedBuffer);
+                return { ...msg, decryptedMessage, decrypted: true };
+              } catch (e) {
+                console.error('Decryption failed:', e);
+                return { ...msg, decryptedMessage: 'Could not decrypt message.', decrypted: false };
+              }
+            })
+          );
+          
+          decryptedMessages.forEach(msg => {
+              updatedHistory[msg.id] = msg;
+          });
+
+          // Client-side sort to avoid Firestore index errors
+          const sortedMessages = Object.values(updatedHistory).sort((a, b) => a.timestamp?.toDate() - b.timestamp?.toDate());
+          messageHistory = updatedHistory;
+          renderMessages(sortedMessages);
+          
+        }, (error) => {
+          console.error("Error fetching messages: ", error);
+          setStatus("Failed to load messages.");
+        });
+      });
+    };
+
+    const renderMessages = (msgs) => {
+      messagesContainer.innerHTML = '';
+      if (msgs.length === 0) {
+        messagesContainer.innerHTML = `<div class="text-center text-gray-400 mt-10">Start a conversation with ${chatUser.username}.</div>`;
+        return;
+      }
+      msgs.forEach(msg => {
+        const messageDiv = document.createElement('div');
+        messageDiv.className = `flex ${msg.senderId === userId ? 'justify-end' : 'justify-start'}`;
+
+        const contentDiv = document.createElement('div');
+        contentDiv.className = `max-w-xs md:max-w-md lg:max-w-lg p-3 rounded-xl shadow-md break-words ${
+          msg.senderId === userId
+            ? 'bg-indigo-600 text-white rounded-br-none'
+            : 'bg-gray-700 text-gray-100 rounded-bl-none'
+        }`;
+        
+        const textP = document.createElement('p');
+        textP.textContent = msg.decryptedMessage || 'Decrypting...';
+        
+        const timeSpan = document.createElement('span');
+        timeSpan.className = 'text-xs opacity-75 mt-1 block';
+        timeSpan.textContent = msg.timestamp?.toDate()?.toLocaleTimeString();
+
+        contentDiv.appendChild(textP);
+        contentDiv.appendChild(timeSpan);
+        messageDiv.appendChild(contentDiv);
+        messagesContainer.appendChild(messageDiv);
+      });
+    };
+    
+    // --- Message Handling ---
+    const handleSelectRecipient = async (button) => {
+      const uid = button.getAttribute('data-uid');
+      const username = button.textContent;
+      const publicKeyBase64 = button.getAttribute('data-public-key');
+
+      // Update UI state
+      chatUser = { uid, username };
+      setStatus(`Chatting with ${username}`);
+      messagesContainer.innerHTML = `<div class="text-center text-gray-400 mt-10">Start a conversation with ${chatUser.username}.</div>`;
+      messageErrorText.textContent = '';
+      messageInput.placeholder = `Message ${username}`;
+      messageInput.disabled = false;
+      sendButton.disabled = false;
+
+      // Import recipient's public key for encryption
+      try {
+        const publicKeyBuffer = base64ToArrayBuffer(publicKeyBase64);
+        recipientPublicKey = await window.crypto.subtle.importKey(
+          "spki",
+          publicKeyBuffer,
+          { name: "RSA-OAEP", hash: "SHA-256" },
+          true,
+          ["encrypt"]
+        );
+      } catch (e) {
+        console.error("Error importing public key:", e);
+        setStatus('Failed to get recipient public key.');
+        recipientPublicKey = null;
+      }
+
+      // Dispatch a custom event to trigger the messages listener for the new conversation
+      const event = new CustomEvent('recipient-selected', { detail: { uid } });
+      document.dispatchEvent(event);
+    };
+
+    const handleSendMessage = async () => {
+      const message = messageInput.value.trim();
+      if (!message || !recipientPublicKey || !chatUser) {
+        messageErrorText.textContent = 'Cannot send message. Please select a user and type a message.';
+        return;
+      }
+      messageErrorText.textContent = '';
+
+      try {
+        const encodedMessage = new TextEncoder().encode(message);
+        const encryptedBuffer = await window.crypto.subtle.encrypt(
+          { name: "RSA-OAEP" },
+          recipientPublicKey,
+          encodedMessage
+        );
+        
+        const encryptedMessageBase64 = arrayBufferToBase64(encryptedBuffer);
+        const conversationId = [userId, chatUser.uid].sort().join('_');
+
+        await addDoc(collection(db, `artifacts/${appId}/public/data/messages`), {
+          encryptedMessage: encryptedMessageBase64,
+          senderId: userId,
+          recipientId: chatUser.uid,
+          conversationId,
+          timestamp: serverTimestamp(),
+        });
+        
+        messageInput.value = '';
+        
+      } catch (e) {
+        console.error("Error sending message:", e);
+        messageErrorText.textContent = 'Failed to send message. Encryption may have failed.';
+      }
+    };
+
+    // --- Event Listeners ---
+    window.onload = () => {
+      initFirebase();
+
+      registerButton.addEventListener('click', handleRegister);
+      sendButton.addEventListener('click', handleSendMessage);
+      messageInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') {
+          handleSendMessage();
+        }
+      });
+    };
+  </script>
+
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+      background: radial-gradient(circle at top left, #2f2762 0%, #171038 100%);
+      background-attachment: fixed;
+    }
+    .frosted-glass {
+      background: rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+  </style>
+</head>
+
+<body class="min-h-screen flex items-center justify-center p-4">
+  <div class="max-w-4xl w-full h-[90vh] mx-auto flex flex-col shadow-2xl rounded-3xl overflow-hidden frosted-glass">
+
+    <!-- Loading Screen -->
+    <div id="loading-screen" class="absolute inset-0 flex flex-col items-center justify-center bg-gray-950 text-gray-300 transition-opacity duration-300">
+      <div class="animate-spin rounded-full h-16 w-16 border-t-2 border-b-2 border-purple-400"></div>
+      <div class="ml-4 mt-4">Connecting to Firebase...</div>
+    </div>
+
+    <!-- Register/Login Screen -->
+    <div id="register-screen" class="flex flex-col items-center justify-center h-full p-4 space-y-6 hidden">
+      <div class="p-8 w-full max-w-sm rounded-3xl shadow-2xl frosted-glass border border-white/20 text-center">
+        <h1 class="text-4xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-purple-400 to-indigo-300 mb-4">
+          Welcome to Saber
+        </h1>
+        <p class="text-gray-300 mb-6">
+          To get started, please choose a username. This will also generate your unique cryptographic keys.
+        </p>
+        <input
+          id="username-input"
+          type="text"
+          class="w-full p-4 mb-4 bg-transparent border border-indigo-700 rounded-xl text-gray-100 placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-purple-400 focus:border-purple-400 transition-all"
+          placeholder="Enter your username"
+        />
+        <button
+          id="register-button"
+          class="w-full p-4 font-semibold text-white rounded-xl shadow-lg transition-all transform hover:scale-105 bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700"
+        >
+          Register & Generate Keys
+        </button>
+      </div>
+    </div>
+
+    <!-- Chat Screen -->
+    <div id="chat-screen" class="flex flex-col h-full hidden">
+      <div class="p-4 border-b border-gray-700 frosted-glass/50 backdrop-blur-sm">
+        <p class="text-sm text-gray-400">
+          Your User ID: <span id="user-id-text" class="font-mono text-gray-300 break-all"></span>
+        </p>
+        <p class="text-sm text-gray-400">
+          <span id="status-text" class="font-semibold text-gray-300">Status: Initializing...</span>
+        </p>
+      </div>
+      
+      <div class="p-4 border-b border-gray-700 frosted-glass/50 backdrop-blur-sm">
+        <h2 class="text-lg font-bold text-gray-200">Your Contacts</h2>
+        <div id="contact-list" class="flex flex-wrap gap-2 mt-2">
+          <!-- Contact buttons will be rendered here -->
+        </div>
+      </div>
+
+      <div id="messages-container" class="flex-grow p-4 overflow-y-auto space-y-4">
+        <!-- Messages will be rendered here -->
+      </div>
+
+      <div class="p-4 border-t border-gray-700 frosted-glass/50 backdrop-blur-sm">
+        <div class="flex space-x-2">
+          <input
+            id="message-input"
+            type="text"
+            class="flex-grow p-3 bg-gray-800 border border-gray-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-purple-400 focus:border-purple-400 text-gray-100 placeholder-gray-500"
+            placeholder="Select a user to chat with"
+            disabled
+          />
+          <button
+            id="send-button"
+            class="p-3 font-semibold text-white rounded-lg transition-colors bg-gray-700 cursor-not-allowed"
+            disabled
+          >
+            Send
+          </button>
+        </div>
+        <p id="message-error-text" class="mt-2 text-sm text-red-500"></p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
